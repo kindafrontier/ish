@@ -1,0 +1,11 @@
+ish
+Copyright 2026 kinda frontier.
+
+span.patch modifies csrc/engine.cu from qwen4_fast by chenwainuo and contributors,
+distributed under Apache-2.0. The patch adds the span verification command and
+blockwise language model head dispatch. It applies to revision
+a44fa901c0f0b97e86931e35d5fd399c8128d4fd.
+https://github.com/chenwainuo/qwen4_fast
+
+The upstream runtime, model weights and tokenizer are obtained separately.
+Their respective terms apply.

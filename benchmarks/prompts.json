@@ -1,0 +1,6 @@
+{
+  "cache": "Write a complete thread-safe Python LRU cache with time-based expiration, a fake clock and three unittest cases. Explain the locking strategy.",
+  "water": "Explain how a city could detect water leaks from hourly district flow data. Give a concrete worked example, possible false positives, and a validation plan in 450 words.",
+  "logic": "A robot can move one or two squares along a strip but cannot take two long steps in succession. Count the paths to square 27 from square 0. Derive and check the recurrence, then supply a small Python implementation.",
+  "sql": "Design a Postgres reservation schema that prevents overlapping bookings per room. Include migration SQL, three transactions demonstrating contention and a brief explanation."
+}

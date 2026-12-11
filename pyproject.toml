@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ish-tools"
+version = "0.1.0"
+description = "Measure speculative decoding, rescue unfinished answers and compare independent samples"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+readme = "README.md"
+
+[project.optional-dependencies]
+fast = ["tokenizers>=0.21,<1"]
+
+[project.scripts]
+ish-fast = "ish.fast:main"
+ish-finish = "ish.finish:main"
+ish-verify = "ish.verify:main"
+ish-bench = "ish.bench:main"
+
+[tool.setuptools]
+packages = ["ish"]

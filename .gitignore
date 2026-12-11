@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+build/
+dist/
+.ruff_cache/
+/engine/
+/models/
+/edits.json
+/other.json
+/*.jsonl

@@ -1,0 +1,59 @@
+diff --git a/csrc/engine.cu b/csrc/engine.cu
+index b079cb6..4d6b483 100644
+--- a/csrc/engine.cu
++++ b/csrc/engine.cu
+@@ -4058,6 +4058,42 @@ struct Qwen4Engine {
+         k_set_i64x2<<<1, 1, 0, stream>>>(d_ple_prev_ctx, a, b);
+     }
+
++    // ish: check a proposed span using the causal prefill path. Predictions after
++    // the first disagreement are conditional on rejected tokens and must be discarded.
++    void check_span(const std::vector<int64_t>& ids, int count) {
++        const int n = (int)ids.size();
++        if (!target_nvfp4_lm || !hc_use_fp8 || !w23_pf_cublaslt || enable_sampling ||
++            n > pf_max_c || n + 16 > max_seq || count < 1 || count > n ||
++            std::any_of(ids.begin(), ids.end(), [](int64_t t) { return t < 0 || t >= VOCAB_SIZE; })) {
++            printf("ERR invalid_span_or_engine_config\n");
++            return;
++        }
++        reset_state();
++        forward_prefill_chunk(ids.data(), n, 0, PLE_EOS_TOKEN_ID, PLE_EOS_TOKEN_ID, false, false);
++        k_quant_act_mxfp8<<<dim3(n, HC_DIM / 128), 128, 0, stream>>>(
++            d_pf_hyper_norm, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, HC_DIM);
++        run_pf_hc_mix(hc_mixer, n, false, false, false);
++        // Reuse the prefill ID buffer after its last read. The head has eight rows of scratch.
++        for (int i = 0; i < count; i += 8) {
++            const int rows = std::min(8, count - i);
++            k_quant_dflash_x_nvfp4_interleaved<<<rows, 128, 0, stream>>>(
++                d_pf_x_in + (size_t)(n - count + i) * HIDDEN_SIZE,
++                d_df_x_nvfp4_w, d_df_x_nvfp4_s, d_df_x_nvfp4_s2);
++            launch_pdl(use_pdl, k_tc_lmhead_argmax_stage1_nvfp4_ldg128, dim3(510), dim3(128), 0, stream,
++                (const uint8_t*)d_df_x_nvfp4_w, (const uint8_t*)d_df_x_nvfp4_s,
++                (const uint8_t*)d_lm_nvfp4_w, (const uint8_t*)d_lm_nvfp4_s, (const float*)d_lm_nvfp4_s2,
++                d_lm_part_v, d_lm_part_i, rows);
++            k_lm_head_argmax_stage2<<<rows, 256, 0, stream>>>(
++                d_lm_part_v, d_lm_part_i, d_pf_tok + i, nullptr, rows, 510);
++        }
++        std::vector<int64_t> out(count);
++        CUDA_CHECK(cudaMemcpyAsync(out.data(), d_pf_tok, count * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        printf("SPAN");
++        for (auto token : out) printf(" %lld", (long long)token);
++        printf("\n");
++    }
++
+     // Complete Generation: No-Spec Autoregressive (B=1) — 100% Static CUDA Graph!
+     std::vector<int64_t> generate_nospec(const std::vector<int64_t>& prompt_ids, int max_new_tokens, double& out_tps, bool stream_tokens = false) {
+         if ((int)prompt_ids.size() + max_new_tokens > max_seq) {
+@@ -5760,6 +5796,11 @@ int main(int argc, char** argv) {
+                 fflush(stdout);
+                 continue;
+             }
++            if (req_mode == "span") {
++                eng.check_span(req_prompt, req_max_new);
++                fflush(stdout);
++                continue;
++            }
+             int avail = eng.max_seq - (int)req_prompt.size() - 16;
+             if (avail < 1) {
+                 printf("ERR prompt_too_long %zu %d\n", req_prompt.size(), eng.max_seq);

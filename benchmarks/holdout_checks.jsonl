@@ -1,0 +1,8 @@
+{"task": "class", "mode": "nospec", "sha256": "e2e5a2a07c2d9fc9c1980784347370dba17aa1d85f2e37e7bad0bc7b01ce515a", "passed": true}
+{"task": "class", "mode": "span", "sha256": "e2e5a2a07c2d9fc9c1980784347370dba17aa1d85f2e37e7bad0bc7b01ce515a", "passed": true}
+{"task": "tail", "mode": "nospec", "sha256": "59d79fe28d5d77d0e138459aaaea6e0333654516efbc10dda72249474680323a", "passed": true}
+{"task": "tail", "mode": "span", "sha256": "59d79fe28d5d77d0e138459aaaea6e0333654516efbc10dda72249474680323a", "passed": true}
+{"task": "message", "mode": "nospec", "sha256": "dfa8872b42d1c6ae729e53f73f593f432d6975bb5fd41ed45f222bfd23ea11fe", "passed": true}
+{"task": "message", "mode": "span", "sha256": "dfa8872b42d1c6ae729e53f73f593f432d6975bb5fd41ed45f222bfd23ea11fe", "passed": true}
+{"task": "fraction", "mode": "nospec", "sha256": "974f609c9d0fe58f5cf84eb77bd1cf5e0673ce4b873060320968f01666bc4255", "passed": true}
+{"task": "fraction", "mode": "span", "sha256": "974f609c9d0fe58f5cf84eb77bd1cf5e0673ce4b873060320968f01666bc4255", "passed": true}

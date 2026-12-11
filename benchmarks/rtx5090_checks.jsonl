@@ -1,0 +1,14 @@
+{"task": "rename", "mode": "nospec", "sha256": "159e30b03c2e2834ffe0f826b8682fb46ea8d8930f43ef7eba83d7614ad37b3f", "passed": true}
+{"task": "rename", "mode": "span", "sha256": "159e30b03c2e2834ffe0f826b8682fb46ea8d8930f43ef7eba83d7614ad37b3f", "passed": true}
+{"task": "timeout", "mode": "nospec", "sha256": "d9617be1f1f4671a280aa7f3103631f5244976704206680b2ed0ed291dfe46b9", "passed": true}
+{"task": "timeout", "mode": "span", "sha256": "d9617be1f1f4671a280aa7f3103631f5244976704206680b2ed0ed291dfe46b9", "passed": true}
+{"task": "docs", "mode": "nospec", "sha256": "d96356041511f57599a181c962795268ec54747e6722ee02f364d44c363b23a4", "passed": true}
+{"task": "docs", "mode": "span", "sha256": "179ebc84f0ac81cbbf87a68d2e90befe70288834cb6449f3f6b4f16aa9bc3695", "passed": true}
+{"task": "stops", "mode": "nospec", "sha256": "586657f742b4e1f82cc6d40f7291c194c50b9877631ff713354d67b0a0257ddb", "passed": true}
+{"task": "stops", "mode": "span", "sha256": "586657f742b4e1f82cc6d40f7291c194c50b9877631ff713354d67b0a0257ddb", "passed": true}
+{"task": "precision", "mode": "nospec", "sha256": "2aeb1cb154aead33bbe650e05145658b82f66812a542e680edb91b70c3133947", "passed": true}
+{"task": "precision", "mode": "span", "sha256": "408e087562e78875d9cbb850eb3b1f7e391666b401c29d11c6fe03b2b5a266c1", "passed": true}
+{"task": "error", "mode": "nospec", "sha256": "ea9612ef08f28b9f91b09e7e5a04fd9819e5edba775249165a8af29b29a60984", "passed": true}
+{"task": "error", "mode": "span", "sha256": "ea9612ef08f28b9f91b09e7e5a04fd9819e5edba775249165a8af29b29a60984", "passed": true}
+{"task": "imports", "mode": "nospec", "sha256": "00090b25be473cc14fc62297b79515c4cda672d0aa48c755c66d44c169e34c15", "passed": true}
+{"task": "imports", "mode": "span", "sha256": "00090b25be473cc14fc62297b79515c4cda672d0aa48c755c66d44c169e34c15", "passed": true}

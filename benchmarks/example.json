@@ -1,0 +1,5 @@
+{
+  "A library lends out 17 books, takes back 8, then lends out 6. How many fewer are on the shelves? End with a line containing only the number.": "15",
+  "Which integer is divisible by 11? A) 145 B) 187 C) 221 D) 228\n\nUse ANSWER: X with the correct letter.": "B",
+  "Five teams each play every other team twice. How many games take place? Give the final number in \\boxed{} on its own line.": "20"
+}
