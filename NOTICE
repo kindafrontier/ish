@@ -1,11 +1,18 @@
 ish
 Copyright 2026 kinda frontier.
 
-span.patch modifies csrc/engine.cu from qwen4_fast by chenwainuo and contributors,
-distributed under Apache-2.0. The patch adds the span verification command and
-blockwise language model head dispatch. It applies to revision
+roll.patch, sample.patch, lines.patch and span.patch modify qwen4_fast by chenwainuo
+and contributors, distributed under Apache-2.0. Upstream revision
 a44fa901c0f0b97e86931e35d5fd399c8128d4fd.
 https://github.com/chenwainuo/qwen4_fast
 
-The upstream runtime, model weights and tokenizer are obtained separately.
-Their respective terms apply.
+roll.patch adds proposal generation, block verification, output projection,
+state restoration and related scheduling changes. sample.patch extends
+roll.patch with sampled verification and a batched BF16 output projection.
+lines.patch adds optional line-count constraints to roll.patch.
+span.patch is an earlier independent experiment in verifying source spans.
+See benchmarks/ROLL.md
+for the pinned upstream input sources and measurement procedure.
+
+The upstream runtime, model weights, tokenizer and external benchmark
+inputs are obtained separately. Their respective terms apply.

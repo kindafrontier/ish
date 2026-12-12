@@ -7,7 +7,7 @@ from math import ceil, comb
 from pathlib import Path
 from statistics import median
 
-from .finish import Endpoint, options
+from .finish import Answer, Endpoint, endpoint_for, options
 from .verify import normalize
 
 
@@ -48,16 +48,32 @@ class Run:
     p95_seconds: float
     blanks: int
     retries: int
+    truncated: int
 
 
-def evaluate(endpoint: Endpoint, suite: dict[str, str]) -> Run:
-    results = [endpoint.ask(prompt) for prompt in suite]
+def summarize(results: list[Answer], suite: dict[str, str]) -> Run:
     times = sorted(r.seconds for r in results)
-    scores = "".join("1" if r.text and normalize(r.text) == normalize(gold) else "0"
+    scores = "".join("1" if r.text and not r.truncated and normalize(r.text) == normalize(gold) else "0"
                      for r, gold in zip(results, suite.values(), strict=True))
     arm = Arm(scores, sum(r.inputs for r in results), sum(r.outputs for r in results))
     return Run(arm, median(times), times[ceil(0.95 * len(times)) - 1],
-               sum(not r.text for r in results), sum(r.retried for r in results))
+               sum(not r.text for r in results), sum(r.retried for r in results),
+               sum(r.truncated for r in results))
+
+
+def evaluate(endpoint: Endpoint, suite: dict[str, str]) -> Run:
+    return summarize([endpoint.ask(prompt) for prompt in suite], suite)
+
+
+def paired(endpoint: Endpoint, suite: dict[str, str]) -> tuple[Run, Run]:
+    # Alternate which policy goes first. Each pair sees the same question.
+    endpoints = (replace(endpoint, reserve=0), endpoint)
+    standard: list[Answer] = []
+    finish: list[Answer] = []
+    for i, prompt in enumerate(suite):
+        for index in (0, 1) if i % 2 == 0 else (1, 0):
+            (standard, finish)[index].append(endpoints[index].ask(prompt))
+    return summarize(standard, suite), summarize(finish, suite)
 
 
 def main() -> None:
@@ -72,8 +88,7 @@ def main() -> None:
         return
     if not isinstance(data, dict) or not data or not all(isinstance(v, str) and v for v in data.values()):
         parser.error("Expected a JSON object mapping prompts to short gold answers")
-    endpoint = Endpoint(args.base, args.model, args.budget, args.reserve)
-    standard = evaluate(replace(endpoint, reserve=0), data)
-    finish = evaluate(endpoint, data)
+    endpoint = endpoint_for(args)
+    standard, finish = paired(endpoint, data)
     print(json.dumps({"standard": asdict(standard), "finish": asdict(finish),
                       "paired": asdict(compare(standard.arm, finish.arm))}))

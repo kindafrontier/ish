@@ -1,0 +1,165 @@
+--- a/csrc/engine.cu
++++ b/csrc/engine.cu
+@@ -451,6 +451,7 @@
+ // ============================================================================
+ #include "ish_series.hpp"
+ #include "ish_head.cuh"
++#include "ish_logits.cuh"
+ 
+ struct Qwen4Engine {
+     static constexpr int MAX_B   = 8;
+@@ -4286,9 +4287,6 @@
+         static_assert(2*parts <= TOP_K*HIDDEN_SIZE);
+         float* scores = d_pf_moe_part8;
+         int* ids = reinterpret_cast<int*>(scores + size_t(count)*parts);
+-        k_quant_act_mxfp8<<<dim3(count, HC_DIM/128), 128, 0, stream>>>(
+-            d_pf_hyper_norm, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, HC_DIM);
+-        run_pf_hc_mix(hc_mixer, count, false, false, false);
+         k_quant_dflash_x_nvfp4_interleaved<<<count,128,0,stream>>>(
+             d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2);
+         ish_head<8><<<dim3(parts,(count+63)/64),128,0,stream>>>(
+@@ -4300,6 +4298,40 @@
+         CUDA_CHECK(cudaStreamSynchronize(stream));
+     }
+ 
++    // Use the original sampler at every accepted position. Rejected rows
++    // never consume random numbers, including the tail after a stop.
++    void ish_sample(const std::vector<int64_t>& span, int64_t* pred, std::mt19937_64& rng) {
++        constexpr int k = q4_sample::SAMPLE_TOPK;
++        constexpr int parts = q4_sample::SAMPLE_TOPK_PARTS;
++        const int count = int(span.size());
++        auto* values = d_pf_moe_part8;
++        auto* ids = reinterpret_cast<int*>(values + count*k);
++        // Use the idle prefill workspace. Its size depends on the context budget.
++        const int room = pf_max_c*TOP_K*HIDDEN_SIZE - 2*count*k;
++        const int step = std::min(256, room/(VOCAB_SIZE+2*k*parts));
++        if (step < 1) throw std::runtime_error("Insufficient sampling workspace");
++        auto* logits = values + 2*count*k;
++        auto* partial = logits + VOCAB_SIZE*step;
++        auto* keys = reinterpret_cast<int*>(partial + step*k*parts);
++        for (int i=0; i<count; i+=step) {
++            int n = std::min(step, count-i);
++            ish_logits<16><<<dim3(VOCAB_SIZE/64,(n+127)/128),128,0,stream>>>(
++                (const uint4*)(d_pf_x_in + i*HIDDEN_SIZE), (const uint4*)lm_head, logits, n);
++            q4_sample::k_logits_topk64_stage1<<<dim3(parts,n),256,0,stream>>>(logits, partial, keys);
++            q4_sample::k_logits_topk64_stage2<<<n,256,0,stream>>>(partial, keys, values+i*k, ids+i*k, nullptr);
++        }
++        std::vector<float> scores(count*k);
++        std::vector<int> tokens(count*k);
++        CUDA_CHECK(cudaMemcpyAsync(scores.data(), values, count*k*sizeof(float), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaMemcpyAsync(tokens.data(), ids, count*k*sizeof(int), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        for (int i=0; i<count; ++i) {
++            auto dist = q4_sample::build_sample_dist(scores.data()+i*k, tokens.data()+i*k, sample_cfg);
++            pred[i] = q4_sample::sample_from_dist(dist, rng);
++            if (i+1==count || span[i+1]!=pred[i] || stop_ids.count(pred[i])) break;
++        }
++    }
++
+     void ish_append(int pos, int count, const __nv_bfloat16* taps) {
+         for (int off=0; off<count; off+=8) {
+             const int n = std::min(8, count-off);
+@@ -4329,7 +4361,7 @@
+ 
+     // The causal prefill pass uses different numerics from one-token decode.
+     // Verify every token. No logit thresholds or partial vocabulary.
+-    int ish_verify(const std::vector<int64_t>& proposal, int pos, int64_t a, int64_t b, int64_t& next, int prefix=1) {
++    int ish_verify(const std::vector<int64_t>& proposal, int pos, int64_t a, int64_t b, int64_t& next, int prefix=1, std::mt19937_64* rng=nullptr) {
+         const int count = int(proposal.size());
+         ish_snapshot(false);
+         ish_prepare();
+@@ -4337,7 +4369,11 @@
+         forward_prefill_chunk(proposal.data(), count, pos, a, b, true, false);
+         ish_recording = false;
+         int64_t pred[4096];
+-        ish_project(count, pred);
++        k_quant_act_mxfp8<<<dim3(count, HC_DIM/128), 128, 0, stream>>>(
++            d_pf_hyper_norm, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, HC_DIM);
++        run_pf_hc_mix(hc_mixer, count, false, false, false);
++        if (enable_sampling && rng) ish_sample(proposal, pred, *rng);
++        else ish_project(count, pred);
+         int used = prefix;
+         while (used < count && pred[used-1] == proposal[used] && !stop_ids.count(pred[used-1])) ++used;
+         next = pred[used-1];
+@@ -4662,7 +4698,7 @@
+                 }
+                 if (!span.empty()) {
+                     pending_acc = 0;
+-                    const int n = ish_verify(span, pos, ple_a, ple_b, anchor_tok);
++                    const int n = ish_verify(span, pos, ple_a, ple_b, anchor_tok, 1, &rng);
+                     roll_cooldown = n < 24 ? (copy_cap ? 1 : 12) : 0;
+                     for (int j=0; j<n; ++j) {
+                         hist.push_back(span[j]);
+@@ -6022,8 +6058,8 @@
+         for (int64_t sid : parse_ids(stop_ids_str)) eng.stop_ids.insert(sid);
+     }
+     if ((roll_cap || copy_cap) && (!eng.target_nvfp4_lm || !eng.hc_use_fp8 || !eng.use_chunked_prefill ||
+-                     !eng.w23_pf_cublaslt || eng.enable_sampling || (eng.kv_mode < 0 || eng.kv_mode > 1))) {
+-        fprintf(stderr,"--ish-roll/--ish-copy requires --fp4 --kv bf16 or fp8 and greedy chunked prefill\n");
++                     !eng.w23_pf_cublaslt || (copy_cap && eng.enable_sampling) || (eng.kv_mode < 0 || eng.kv_mode > 1))) {
++        fprintf(stderr,"--ish-roll/--ish-copy requires --fp4 --kv bf16 or fp8 and chunked prefill. Sampling requires --ish-roll without --ish-copy\n");
+         return 2;
+     }
+     eng.ish_roll = roll_cap;
+@@ -6074,7 +6110,7 @@
+                 continue;
+             }
+             eng.ish_stats = {};
+-            if (cmd == "GEN_S" && (roll_cap || copy_cap)) {
++            if (cmd == "GEN_S" && (copy_cap || (roll_cap && !eng.enable_sampling))) {
+                 puts("ERR ish_greedy_only");
+                 fflush(stdout);
+                 continue;
+@@ -6135,7 +6171,7 @@
+             } else {
+                 const bool base = req_mode == "base";
+                 const bool offer = cmd == "GEN_O";
+-                if (offer && (req_mode != "hybrid" || !eng.ish_roll || eng.ish_copy)) {
++                if (offer && (req_mode != "hybrid" || !eng.ish_roll || eng.ish_copy || eng.enable_sampling)) {
+                     puts("ERR offer_needs_roll_only");
+                     fflush(stdout);
+                     continue;
+--- /dev/null
++++ b/csrc/ish_logits.cuh
+@@ -0,0 +1,41 @@
++// Copyright 2026 kinda frontier. Licensed under Apache-2.0.
++#pragma once
++
++// Same BF16 MMA order as k_tc_lmhead_logits_bf16, sharing weights across 8*N rows.
++template<int N>
++__global__ void ish_logits(const uint4* __restrict__ x, const uint4* __restrict__ w,
++                           float* __restrict__ scores, int count) {
++    static_assert(VOCAB_SIZE % 64 == 0);
++    constexpr int stride = HIDDEN_SIZE / 8;
++    int lane = threadIdx.x & 31;
++    int first = blockIdx.y * (8*N);
++    int row = blockIdx.x * 64 + (threadIdx.x/32)*16 + lane / 4;
++    int group = lane & 3;
++    float4 sums[N] = {};
++    #pragma unroll 2
++    for (int k=0; k<stride; k+=4) {
++        uint4 a = w[row*stride+k+group];
++        uint4 b = w[(row+8)*stride+k+group];
++        #pragma unroll
++        for (int j=0; j<N; ++j) {
++            int src = min(first + 8*j + lane/4, count-1);
++            uint4 v = x[src*stride+k+group];
++            auto& d = sums[j];
++            mma_m16n8k16_bf16(d.x,d.y,d.z,d.w,a.x,b.x,a.y,b.y,v.x,v.y);
++            mma_m16n8k16_bf16(d.x,d.y,d.z,d.w,a.z,b.z,a.w,b.w,v.z,v.w);
++        }
++    }
++    #pragma unroll
++    for (int j=0; j<N; ++j) {
++        int pos = first + 8*j + 2*group;
++        int at = pos*VOCAB_SIZE+row;
++        if (pos<count) {
++            scores[at] = sums[j].x;
++            scores[at+8] = sums[j].z;
++        }
++        if (pos+1<count) {
++            scores[at+VOCAB_SIZE] = sums[j].y;
++            scores[at+VOCAB_SIZE+8] = sums[j].w;
++        }
++    }
++}

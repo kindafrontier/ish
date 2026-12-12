@@ -1,4 +1,6 @@
-# Reproduce the results
+# Earlier file edits and answer recovery
+
+For the current release, use the [long-draft build and benchmarks](ROLL.md). The historical instructions below are for the smaller span experiment. Use a separate clean checkout if you want to run both.
 
 ## Build the decoder
 
@@ -31,7 +33,7 @@ python benchmarks/check_edits.py engine/ish_fast models other.json > second_chec
 python benchmarks/summary.py first.jsonl second.jsonl
 ```
 
-We ran the first suite on [engine.py](../ish/engine.py) during development. We then froze the decoder and chose four more tasks on [bench.py](../ish/bench.py). Both suites use small Python files from this project. They do not measure repository-wide edits.
+We ran the first suite on [engine.py](sources/engine.py.in) during development. We then froze the decoder and chose four more tasks on [bench.py](sources/bench.py.in). Both suites use small Python files from this project. They do not measure repository-wide edits.
 
 | Workload | Greedy | DFlash2 | Hybrid | ish span | Span matches greedy |
 | --- | ---: | ---: | ---: | ---: | ---: |

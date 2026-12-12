@@ -1,0 +1,108 @@
+--- a/csrc/engine.cu
++++ b/csrc/engine.cu
+@@ -450,6 +450,7 @@
+ // Main Inference Engine
+ // ============================================================================
+ #include "ish_series.hpp"
++#include "ish_lines.hpp"
+ #include "ish_head.cuh"
+ 
+ struct Qwen4Engine {
+@@ -4174,6 +4175,11 @@
+ 
+     // ish. Only used by explicit --ish-roll or --ish-copy hybrid requests.
+     int ish_roll = 0, ish_copy = 0;
++    ish::Lines lines;
++
++    int64_t line_token(int64_t t) {
++        return lines.goal ? lines.select(t, stop_ids.count(t) != 0) : t;
++    }
+     struct IshStats {
+         int64_t blocks = 0, drafted = 0, accepted = 0, copied = 0;
+     } ish_stats;
+@@ -4339,8 +4345,10 @@
+         int64_t pred[4096];
+         ish_project(count, pred);
+         int used = prefix;
+-        while (used < count && pred[used-1] == proposal[used] && !stop_ids.count(pred[used-1])) ++used;
+-        next = pred[used-1];
++        next = line_token(pred[used-1]);
++        while (used < count && next == proposal[used] && !stop_ids.count(next)) {
++            next = line_token(pred[used++]);
++        }
+         if (stop_ids.count(next)) return used;
+         if (used < count) {
+             ish_snapshot(true);
+@@ -4542,6 +4550,7 @@
+         }
+ 
+         std::vector<int64_t> gen(hist.begin()+prompt_ids.size(), hist.end());
++        anchor_tok = line_token(anchor_tok);
+         gen.push_back(anchor_tok);
+         const size_t first_chunk = gen.size();
+         if (stream_tokens) ish_emit(gen, int(first_chunk));
+@@ -4737,6 +4746,7 @@
+                 } else {
+                     target_tok = target_preds[cur];
+                 }
++                target_tok = line_token(target_tok);
+                 int next_child = -1;
+                 if (is_lin) {
+                     if (cur + 1 < 8 && block_toks[cur + 1] == target_tok) next_child = cur + 1;
+@@ -6073,6 +6083,12 @@
+                 eng.ish_report();
+                 continue;
+             }
++            if (cmd == "LINES") {
++                printf("LINES %d %d %d\n",eng.lines.goal,eng.lines.extended,eng.lines.closed);
++                fflush(stdout);
++                continue;
++            }
++            eng.lines = {};
+             eng.ish_stats = {};
+             if (cmd == "GEN_S" && (roll_cap || copy_cap)) {
+                 puts("ERR ish_greedy_only");
+@@ -6092,6 +6108,14 @@
+                 eng.sample_cfg.top_p = r_top_p;
+                 eng.sample_cfg.top_k = r_top_k;
+                 eng.sample_cfg.seed  = r_seed;
++            } else if (cmd == "GEN_L") {
++                if (!(iss >> eng.lines.goal >> req_mode >> req_max_new >> req_stops >> req_ids)
++                    || !eng.ish_roll || eng.ish_copy || eng.enable_sampling || req_mode != "hybrid"
++                    || eng.lines.goal < 3 || eng.lines.goal > req_max_new || req_stops != "248044,248046") {
++                    puts("ERR invalid_line_budget");
++                    fflush(stdout);
++                    continue;
++                }
+             } else if (cmd == "GEN" || cmd == "GEN_O") {
+                 if (!(iss >> req_mode >> req_max_new >> req_stops >> req_ids)) {
+                     printf("ERR bad_request\n");
+--- /dev/null
++++ b/csrc/ish_lines.hpp
+@@ -0,0 +1,26 @@
++// Copyright 2026 kinda frontier. Licensed under Apache-2.0.
++#pragma once
++#include <cstdint>
++
++namespace ish {
++// Optional constrained generation for files with standalone newline tokens.
++// Supply the row count only. Never read or synthesize field values.
++struct Lines {
++    static constexpr int64_t lf = 198, end = 248046;
++    int goal = 0, extended = 0, closed = 0, breaks = 0;
++    bool fresh = true;
++
++    int64_t select(int64_t token, bool stop) {
++        if (stop && !fresh && breaks >= 2 && breaks+1 < goal) {
++            ++extended;
++            token = lf;
++        } else if (token == lf && !fresh && breaks+1 == goal) {
++            ++closed;
++            return end;
++        }
++        fresh = token == lf;
++        breaks += fresh;
++        return token;
++    }
++};
++} // namespace ish

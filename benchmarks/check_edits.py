@@ -7,7 +7,6 @@ import json
 import sys
 from pathlib import Path
 
-from tokenizers import Tokenizer
 
 from ish.engine import command, generate, resident
 from ish.fast import encode
@@ -45,6 +44,8 @@ def valid(name: str, original: str, updated: str) -> bool:
 
 
 def main() -> None:
+    from tokenizers import Tokenizer
+
     engine, models, prompts = map(Path, sys.argv[1:])
     tok = Tokenizer.from_file(str(models / "tokenizer-compat/tokenizer.json"))
     with resident(command(engine, models, 12)) as pipes:

@@ -1,0 +1,842 @@
+--- a/csrc/engine.cu
++++ b/csrc/engine.cu
+@@ -449,6 +449,9 @@
+ // ============================================================================
+ // Main Inference Engine
+ // ============================================================================
++#include "ish_series.hpp"
++#include "ish_head.cuh"
++
+ struct Qwen4Engine {
+     static constexpr int MAX_B   = 8;
+     static constexpr int LM_PARTS = 1024;
+@@ -958,7 +961,10 @@
+             kv_mode = (max_seq <= 65536) ? 0 : ((max_seq <= 524544) ? 1 : 2);
+         }
+         max_groups = (max_seq + QSA_COMPRESS_RATIO - 1) / QSA_COMPRESS_RATIO;
+-        pf_max_c = (max_seq >= 524288) ? (target_jmeans_lm ? 1024 : 2048) : PF_MAX_C;
++        // Keep the original workspace for dense attention and ordinary runs.
++        // On the 32 GB target the sparse KV cache leaves room for larger chunks.
++        const bool wide = kv_mode == 1 && max_seq <= 131072 && (ish_roll || ish_copy);
++        pf_max_c = max_seq >= 524288 ? (target_jmeans_lm ? 1024 : 2048) : (wide ? PF_MAX_C : 4096);
+ 
+         alloc_state_and_scratch();
+         setup_l2_pinning();
+@@ -1042,6 +1048,8 @@
+     }
+ 
+     ~Qwen4Engine() {
++        if (ish_saved) cudaFree(ish_saved);
++        if (ish_tape) cudaFree(ish_tape);
+         if (graph_b1) cudaGraphExecDestroy(graph_b1);
+         if (graph_b8_verify) cudaGraphExecDestroy(graph_b8_verify);
+         if (graph_df_draft) cudaGraphExecDestroy(graph_df_draft);
+@@ -2448,7 +2456,10 @@
+                                          + (size_t)QSA_IDX_TIE_CAP * (sizeof(int) + sizeof(float))
+                                          + (size_t)score_stride * sizeof(float) + 1024;
+                 const size_t avail = (total_cap > off) ? (total_cap - off) : 0;
+-                int mb_cap = std::min(QSA_PF_IDX_MBATCH, (int)(avail / per_q_bytes) & ~31);
++                // Group more independent prompt positions per launch. Keep
++                // the selection budget and arithmetic for each query intact.
++                const int queries = (ish_roll || ish_copy) ? 1024 : QSA_PF_IDX_MBATCH;
++                int mb_cap = std::min(queries, (int)(avail / per_q_bytes) & ~31);
+                 if (mb_cap < 32) mb_cap = 32;
+ 
+                 auto* pf_idx_hist   = static_cast<int*>(carve((size_t)mb_cap * QSA_IDX_BINS * sizeof(int)));
+@@ -2564,6 +2575,7 @@
+     }
+ 
+     void dispatch_pf_gdn_conv1d_silu(int gdn_i, const TargetLayerWeights& lw, int C) {
++        if (ish_recording) ish_transfer(gdn_i, C, false);
+         if (C < 64 || !w21_pf_v2) {
+             k_pf_gdn_conv1d_silu<<<GDN_CONV_DIM / 256, 256, 0, stream>>>(
+                 d_pf_qkvz, lw.gdn_conv, d_gdn_conv_state[gdn_i], C
+@@ -2818,6 +2830,7 @@
+                 k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(ple_k, ple_norm_k, ple_kn);
+                 k_grouped_rmsnorm_2048<<<dim3(C, 4), 256, 0, stream>>>(d_pf_hyper, ple_norm_q, ple_qn);
+                 k_ple_gate_streams<<<dim3(C, 4), 256, 0, stream>>>(ple_kn, ple_qn, ple_v, ple_norm_c, ple_gv, ple_gvn);
++                if (ish_recording) ish_track_ple(ple_gvn, C);
+                 k_pf_ple_dilated_conv_add<<<HC_DIM / 256, 256, 0, stream>>>(
+                     d_pf_hyper, ple_gv, ple_gvn, ple_conv1d, d_ple_conv_state, C
+                 );
+@@ -4159,15 +4172,268 @@
+         return gen;
+     }
+ 
+-    // Complete Generation: 100%-Lossless DFlash2 (or Hybrid DFlash2 + Suffix-Tree N-Gram) Speculation (B=8)
++    // ish. Only used by explicit --ish-roll or --ish-copy hybrid requests.
++    int ish_roll = 0, ish_copy = 0;
++    struct IshStats {
++        int64_t blocks = 0, drafted = 0, accepted = 0, copied = 0;
++    } ish_stats;
++
++    void ish_report() const {
++        printf("ISH 1 %d %d %d %d %lld %lld %lld %lld %d\n", ish_roll, ish_copy,
++               max_seq, suffix_ngram, (long long)ish_stats.blocks, (long long)ish_stats.drafted,
++               (long long)ish_stats.accepted, (long long)ish_stats.copied, ish_tape != nullptr);
++        fflush(stdout);
++    }
++
++    // A copy draft must stay within the original prompt, including at most
++    // its first end marker. Every token after the anchor is untrusted.
++    std::vector<int64_t> ish_from_prompt(const std::vector<int64_t>& prompt, int start, int cap) {
++        if (start < 0 || start >= int(prompt.size())) return {};
++        const int end = std::min(start + cap, int(prompt.size()));
++        int i = start;
++        while (i < end && !stop_ids.count(prompt[i])) ++i;
++        if (i - start < 32) return {};
++        return {prompt.begin()+start, prompt.begin()+i};
++    }
++    static constexpr size_t recurrent_bytes = size_t(30)*32*128*128*sizeof(float);
++    static constexpr size_t conv_bytes = 3*GDN_CONV_DIM*sizeof(__nv_bfloat16);
++    static constexpr size_t tail_bytes = 3*QSA_INDEX_HEAD_DIM*sizeof(__nv_bfloat16);
++    static constexpr size_t ple_bytes = 9*HC_DIM*sizeof(__nv_bfloat16);
++    uint8_t* ish_saved = nullptr;
++
++    // Keep only the inputs that evolve the recurrent state. Attention KV
++    // and DFlash taps for an accepted prefix are already in their final slots.
++    static constexpr size_t ish_taps = 5*HIDDEN_SIZE;
++    static constexpr size_t ring_size = DFLASH_SLIDING_WIN*ish_taps;
++    static constexpr size_t qkvz_size = GDN_CONV_DIM + GDN_VAL_DIM;
++    static constexpr size_t stride = GDN_CONV_DIM + 2*GDN_NUM_V_HEADS;
++    __nv_bfloat16* ish_tape = nullptr;
++    int ish_stride = 0;
++    bool ish_recording = false;
++
++    void ish_prepare() {
++        if (ish_stride) return;
++        ish_stride = std::min(pf_max_c, std::max(ish_copy, ish_roll));
++        const size_t state = kv_mode ? 0 : 30*stride*ish_stride + HC_DIM*(ish_stride+9);
++        const size_t bytes = (state + ring_size)*sizeof(__nv_bfloat16);
++        size_t available, total;
++        CUDA_CHECK(cudaMemGetInfo(&available, &total));
++        if (available > bytes + (256UL<<20)) CUDA_CHECK(cudaMalloc(&ish_tape, bytes));
++    }
++
++    __nv_bfloat16* ish_history() { return ish_tape + 30*stride*ish_stride; }
++
++    void ish_track_ple(const __nv_bfloat16* values, int n) {
++        CUDA_CHECK(cudaMemcpyAsync(ish_history(), d_ple_conv_state, ple_bytes,
++                                   cudaMemcpyDeviceToDevice, stream));
++        CUDA_CHECK(cudaMemcpyAsync(ish_history() + 9*HC_DIM, values,
++                                   size_t(n)*HC_DIM*sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
++    }
++
++    void ish_transfer(int layer, int count, bool restore) {
++        // Z only gates the layer output. Recovery uses Q, K, V and
++        // the two decay inputs. Drop the final 4096 columns of each row.
++        auto* saved = ish_tape + layer*stride*ish_stride;
++        constexpr size_t pitch = GDN_CONV_DIM*sizeof(__nv_bfloat16);
++        constexpr size_t live = qkvz_size*sizeof(__nv_bfloat16);
++        CUDA_CHECK(cudaMemcpy2DAsync(restore ? d_pf_qkvz : saved, restore ? live : pitch,
++                                    restore ? saved : d_pf_qkvz, restore ? pitch : live,
++                                    pitch, count, cudaMemcpyDeviceToDevice, stream));
++        auto* ba = saved + size_t(ish_stride)*GDN_CONV_DIM;
++        CUDA_CHECK(cudaMemcpyAsync(restore ? d_pf_ba : ba, restore ? ba : d_pf_ba,
++                                    size_t(count)*2*GDN_NUM_V_HEADS*sizeof(__nv_bfloat16),
++                                    cudaMemcpyDeviceToDevice, stream));
++    }
++
++    void ish_resume(int count) {
++        CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, ish_history() + size_t(count)*HC_DIM,
++                                   ple_bytes, cudaMemcpyDeviceToDevice, stream));
++        int g = 0;
++        for (int l=0; l<NUM_LAYERS; ++l) {
++            const auto& lw = layers[l];
++            if (lw.is_full_attn) continue;
++            ish_transfer(g, count, true);
++            dispatch_pf_gdn_conv1d_silu(g, lw, count);
++            dispatch_pf_gdn_wy(g, lw, count);
++            ++g;
++        }
++    }
++
++    // KV slots beyond the committed prefix are overwritten on the next
++    // step. The convolution and recurrent state need a real checkpoint.
++    void ish_snapshot(bool restore) {
++        if (!ish_saved) {
++            CUDA_CHECK(cudaMalloc(&ish_saved, recurrent_bytes + ple_bytes + 30*conv_bytes + 10*tail_bytes));
++        }
++        uint8_t* p = ish_saved;
++        auto copy = [&](void* live, size_t len) {
++            void* src = restore ? p : live;
++            void* dst = restore ? live : p;
++            CUDA_CHECK(cudaMemcpyAsync(dst, src, len, cudaMemcpyDeviceToDevice, stream));
++            p += len;
++        };
++        copy(d_gdn_state_slab, recurrent_bytes);
++        copy(d_ple_conv_state, ple_bytes);
++        for (int i=0; i<30; ++i) copy(d_gdn_conv_state[i], conv_bytes);
++        if (qsa_sparse && kv_mode)
++            for (int i=0; i<10; ++i) copy(d_idx_tail[i], tail_bytes);
++    }
++
++    // MoE workspace and token IDs are dead after prefill. Reuse them for
++    // 510 partial maxima per position and the full-vocabulary winners.
++    void ish_project(int count, int64_t* pred) {
++        constexpr int parts = 510;
++        static_assert(2*parts <= TOP_K*HIDDEN_SIZE);
++        float* scores = d_pf_moe_part8;
++        int* ids = reinterpret_cast<int*>(scores + size_t(count)*parts);
++        k_quant_act_mxfp8<<<dim3(count, HC_DIM/128), 128, 0, stream>>>(
++            d_pf_hyper_norm, d_pf_hyper_mxfp8_w, d_pf_hyper_mxfp8_s, HC_DIM);
++        run_pf_hc_mix(hc_mixer, count, false, false, false);
++        k_quant_dflash_x_nvfp4_interleaved<<<count,128,0,stream>>>(
++            d_pf_x_in, d_pf_x_nvfp4_w, d_pf_x_nvfp4_s, d_pf_x_nvfp4_s2);
++        ish_head<8><<<dim3(parts,(count+63)/64),128,0,stream>>>(
++            (const uint4*)d_pf_x_nvfp4_w, (const uint4*)d_pf_x_nvfp4_s,
++            (const uint4*)d_lm_nvfp4_w, (const uint4*)d_lm_nvfp4_s, d_lm_nvfp4_s2,
++            scores, ids, count);
++        k_lm_head_argmax_stage2<<<count,256,0,stream>>>(scores, ids, d_pf_tok, nullptr, count, parts);
++        CUDA_CHECK(cudaMemcpyAsync(pred, d_pf_tok, count*sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++    }
++
++    void ish_append(int pos, int count, const __nv_bfloat16* taps) {
++        for (int off=0; off<count; off+=8) {
++            const int n = std::min(8, count-off);
++            CUDA_CHECK(cudaMemcpyAsync(d_aux_hidden, taps + size_t(off)*5*HIDDEN_SIZE,
++                size_t(n)*5*HIDDEN_SIZE*sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
++            set_pos_async(pos+off);
++            dflash2_append_context<8>(n, d_pos);
++        }
++    }
++
++    // Defer work for the drafter while long blocks keep arriving. When a
++    // normal step needs its cache, only the trailing attention window matters.
++    void ish_window(int pos, int count, bool flush) {
++        auto* ring = kv_mode ? ish_tape : ish_history() + HC_DIM*(ish_stride+9);
++        const int end = pos+count;
++        int i = std::max(pos, end-DFLASH_SLIDING_WIN);
++        while (i<end) {
++            const int index = i % DFLASH_SLIDING_WIN;
++            const int n = std::min(end-i, DFLASH_SLIDING_WIN-index);
++            auto* at = ring + index*ish_taps;
++            if (flush) ish_append(i, n, at);
++            else CUDA_CHECK(cudaMemcpyAsync(at, d_pf_aux_hidden + (i-pos)*ish_taps,
++                        n*ish_taps*sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream));
++            i += n;
++        }
++    }
++
++    // The causal prefill pass uses different numerics from one-token decode.
++    // Verify every token. No logit thresholds or partial vocabulary.
++    int ish_verify(const std::vector<int64_t>& proposal, int pos, int64_t a, int64_t b, int64_t& next, int prefix=1) {
++        const int count = int(proposal.size());
++        ish_snapshot(false);
++        ish_prepare();
++        ish_recording = ish_tape && !kv_mode;
++        forward_prefill_chunk(proposal.data(), count, pos, a, b, true, false);
++        ish_recording = false;
++        int64_t pred[4096];
++        ish_project(count, pred);
++        int used = prefix;
++        while (used < count && pred[used-1] == proposal[used] && !stop_ids.count(pred[used-1])) ++used;
++        next = pred[used-1];
++        if (stop_ids.count(next)) return used;
++        if (used < count) {
++            ish_snapshot(true);
++            // In sparse attention, groups of four keys share a compressed
++            // index. Restore the tail and rebuild only the accepted prefix.
++            if (ish_tape && !kv_mode) ish_resume(used);
++            else forward_prefill_chunk(proposal.data(), used, pos, a, b, true, false);
++        }
++        if (ish_tape) ish_window(pos, used, false);
++        else ish_append(pos, used, d_pf_aux_hidden);
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        return used;
++    }
++
++    // If an input ends with a previously seen prefix, score its continuation
++    // together with prefill. This postpones the first response; always measure
++    // the full request and count every token in the first chunk separately.
++    bool ish_start(const std::vector<int64_t>& prompt, int limit,
++                   std::vector<int64_t>& hist, int64_t& anchor) {
++        const int n = int(prompt.size());
++        const int cap = std::min(ish_copy, pf_max_c) - n;
++        if (n < 36 || cap < 32 || limit < 33) return false;
++        int source = -1, longest = 2;
++        for (int end=n-32; end>=3; --end) {
++            // Qwen4 groups consecutive line breaks into single tokens.
++            int length = prompt.back()==198 && (prompt[end-1]==271 || prompt[end-1]==1358);
++            while (length < std::min(end,16) && prompt[end-length-1]==prompt[n-length-1]) ++length;
++            if (length <= longest) continue;
++            source = end;
++            longest = length;
++        }
++        if (source > 0 && prompt[source-1] == 198) {
++            // Exclude a short single-line preamble separated by a blank line.
++            for (int k=source; k<source+16; ++k) {
++                if (prompt[k] == 198) break;
++                if (prompt[k] == 271 || prompt[k] == 1358) {
++                    source = k+1;
++                    break;
++                }
++            }
++        }
++        auto continuation = ish_from_prompt(prompt, source, std::min(limit-1, cap));
++        if (continuation.empty()) return false;
++        hist = prompt;
++        hist.insert(hist.end(), continuation.begin(), continuation.end());
++        const int used = ish_verify(hist, 0, PLE_EOS_TOKEN_ID, PLE_EOS_TOKEN_ID, anchor, n);
++        hist.resize(used);
++        ish_stats = {1, int64_t(continuation.size()), used-n, used-n};
++        return true;
++    }
++
++    // The caller can propose arbitrary continuations. The checked anchor
++    // always comes from the model, never from the client. An empty line
++    // retries after another 32 visible tokens. A dash ends proposals.
++    static std::vector<int64_t> ish_offer(int64_t anchor, int cap, int seen, int& request) {
++        if (seen < request || cap < 32) return {};
++        printf("D %d\n", cap - 1);
++        fflush(stdout);
++        std::string line;
++        if (!std::getline(std::cin, line) || line == "-") {
++            request = 0x7fffffff;
++            return {};
++        }
++        request = seen + 32;
++        std::istringstream input(line);
++        std::vector<int64_t> span{anchor};
++        int64_t id;
++        while (input >> id) {
++            if (id < 0 || id >= VOCAB_SIZE || int(span.size()) >= cap) return {};
++            span.push_back(id);
++        }
++        if (!input.eof() || span.size() < 32) return {};
++        return span;
++    }
++
++    static void ish_emit(const std::vector<int64_t>& output, int n) {
++        printf("T ");
++        for (size_t j=output.size()-n; j<output.size(); ++j)
++            printf("%s%lld", (j > output.size()-n) ? "," : "", (long long)output[j]);
++        puts("");
++        fflush(stdout);
++    }
++
++    // Hybrid requests can opt in to prefill scoring. Its arithmetic differs from one-token decode.
++    // DFlash2 (or Hybrid DFlash2 + Suffix-Tree N-Gram) Speculation (B=8)
+     // When use_suffix=true: scans prompt+output history (< 2us on CPU) for a matching 4-gram ending at
+     // anchor_tok; on a hit, skips DFlash2 drafting completely (0.00 ms draft!) and verifies the exact
+-    // suffix continuation via graph_b8_verify (100% lossless greedy verification!).
++    // suffix continuation via graph_b8_verify if no wider proposal is available.
+     std::vector<int64_t> generate_dflash2(
+         const std::vector<int64_t>& prompt_ids, int max_new_tokens,
+         double& out_tps, double& out_avg_accept,
+         bool use_suffix = false, int* out_suffix_hits = nullptr, int* out_total_steps = nullptr,
+-        bool stream_tokens = false
++        bool stream_tokens = false, bool use_ish = true, bool offer = false
+     ) {
+         if ((int)prompt_ids.size() + max_new_tokens + 8 > max_seq) {
+             fprintf(stderr, "ERROR: prompt (%zu) + max_new (%d) + 8 exceeds --max-seq %d! Pass --max-seq %zu (and --kv int4 for >256K).\n",
+@@ -4185,7 +4451,10 @@
+         int pos = 0;
+         int64_t anchor_tok = 0;
+         const int df_win_start = std::max(0, (int)prompt_ids.size() - DFLASH_SLIDING_WIN);
+-        if (use_chunked_prefill && (int)prompt_ids.size() > 32) {
++        const bool joined = use_ish && use_suffix && ish_copy && ish_start(prompt_ids, max_new_tokens, hist, anchor_tok);
++        if (joined) {
++            pos = int(hist.size());
++        } else if (use_chunked_prefill && (int)prompt_ids.size() > 32) {
+             while (pos < (int)prompt_ids.size()) {
+                 int chunk = std::min(pf_max_c, (int)prompt_ids.size() - pos);
+                 int64_t ple_a = (pos >= 2) ? prompt_ids[pos - 2] : PLE_EOS_TOKEN_ID;
+@@ -4272,13 +4541,18 @@
+             k_set_int<<<1, 1, 0, stream>>>(d_df_num_extra, 0);
+         }
+ 
+-        std::vector<int64_t> gen;
++        std::vector<int64_t> gen(hist.begin()+prompt_ids.size(), hist.end());
+         gen.push_back(anchor_tok);
+-        if (stream_tokens) { printf("T %lld\n", (long long)anchor_tok); fflush(stdout); }
++        const size_t first_chunk = gen.size();
++        if (stream_tokens) ish_emit(gen, int(first_chunk));
+ 
+         int verify_steps = 0;
+         int total_accepted = 0;
+         int suffix_hits = 0;
++        int deferred = joined && ish_tape ? pos : 0;
++        int roll_cooldown = 0, request = 1;
++        const int copy_cap = use_ish && use_suffix ? std::min(ish_copy, pf_max_c) : 0;
++        const int roll_cap = use_ish && use_suffix ? std::min(ish_roll, pf_max_c) : 0;
+         int pending_acc = 0;
+         int pending_pos = 0;
+         uint64_t pending_path_packed = 0x0706050403020100ULL;
+@@ -4315,6 +4589,7 @@
+             //   - match_len >= suffix_ngram (default 12): exact verbatim 0-draft bypass!
+             //   - 6 <= match_len < suffix_ngram: grafted into Lattice-DDTree (cures 2K DFlash2 window blindness!)
+             bool did_suffix = false;
++            int source = -1;
+             SuffixHint suf_hint{};
+             suf_hint.match_len = 0;
+             if (use_suffix && (int)hist.size() >= 12) {
+@@ -4344,6 +4619,7 @@
+                         h_tok_pin[0] = anchor_tok;
+                         for (int k = 1; k < 8; ++k) h_tok_pin[k] = hist[best_i + k];
+                         did_suffix = true;
++                        source = best_i;
+                     } else if (best_ml >= 6) {
+                         suf_hint.match_len = best_ml;
+                         for (int k = 0; k < 7; ++k) suf_hint.tok[k] = hist[best_i + 1 + k];
+@@ -4355,13 +4631,55 @@
+             int64_t ple_a = (hn >= 2) ? hist[hn - 2] : PLE_EOS_TOKEN_ID;
+             int64_t ple_b = (hn >= 1) ? hist[hn - 1] : PLE_EOS_TOKEN_ID;
+ 
+-            if (did_suffix) {
++            bool from_prompt = false;
++            std::vector<int64_t> span;
++            if ((roll_cap || copy_cap) && roll_cooldown-- <= 0) {
++                const int left = max_new_tokens-int(gen.size());
++                const int capacity = left >= roll_cap || left <= 512 ? std::min(roll_cap,left) : (left+1)/2;
++                if (copy_cap && source >= 0)
++                    span = ish_from_prompt(prompt_ids, source, std::min(copy_cap, max_new_tokens-int(gen.size())));
++                from_prompt = !span.empty();
++                if (offer) span = ish_offer(anchor_tok, std::min(roll_cap,left), int(gen.size()), request);
++                else if (span.empty() && roll_cap) span = ish::Series::propose(gen, capacity);
++                if (span.empty() && !copy_cap && gen.size()>=256) roll_cooldown = 1;
++                if (span.size() >= 8 && span.size() < 32) {
++                    std::copy_n(span.begin(), 8, h_tok_pin);
++                    span.clear();
++                    did_suffix = true;
++                }
++            }
++            if (span.empty() && deferred) {
++                ish_window(pos-deferred, deferred, true);
++                deferred = 0;
++            }
++            if (did_suffix || !span.empty()) {
+                 k_set_spec_step_args<<<1, 1, 0, stream>>>(
+                     d_pos_commit, pending_pos, d_pos, pos, d_df_mask_ids, anchor_tok, d_ple_prev_ctx, ple_a, ple_b,
+                     d_commit_path, pending_path_packed, d_tree_temp, eff_tree_temp, d_suf_hint, suf_hint
+                 );
+                 if (pending_acc > 0) {
+                     CUDA_CHECK(cudaGraphLaunch(use_short_graph ? graph_commit_rb_short[pending_acc] : graph_commit_rb[pending_acc], stream));
++                }
++                if (!span.empty()) {
++                    pending_acc = 0;
++                    const int n = ish_verify(span, pos, ple_a, ple_b, anchor_tok);
++                    roll_cooldown = n < 24 ? (copy_cap ? 1 : 12) : 0;
++                    for (int j=0; j<n; ++j) {
++                        hist.push_back(span[j]);
++                        insert4(int(hist.size())-1);
++                    }
++                    gen.insert(gen.end(), span.begin()+1, span.begin()+n);
++                    gen.push_back(anchor_tok);
++                    pos += n;
++                    total_accepted += n;
++                    ++verify_steps;
++                    ++ish_stats.blocks;
++                    ish_stats.drafted += span.size()-1;
++                    ish_stats.accepted += n-1;
++                    if (from_prompt) ish_stats.copied += n-1;
++                    if (ish_tape) deferred += n;
++                    if (stream_tokens) ish_emit(gen, n);
++                    continue;
+                 }
+                 k_set_linear_tree_spec<<<1, 1, 0, stream>>>(d_tree_spec);
+                 CUDA_CHECK(cudaMemcpyAsync(d_df_block_ids, h_tok_pin, 8 * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+@@ -4484,7 +4802,7 @@
+         CUDA_CHECK(cudaStreamSynchronize(stream));
+         auto t1 = std::chrono::high_resolution_clock::now();
+         double dt = std::chrono::duration<double>(t1 - t0).count();
+-        out_tps = (gen.size() > 1) ? ((gen.size() - 1) / dt) : 0.0;
++        out_tps = (gen.size() > first_chunk) ? ((gen.size() - first_chunk) / dt) : 0.0;
+         out_avg_accept = (verify_steps > 0) ? ((double)total_accepted / verify_steps) : 0.0;
+         if (out_suffix_hits) *out_suffix_hits = suffix_hits;
+         if (out_total_steps) *out_total_steps = verify_steps;
+@@ -5521,6 +5839,7 @@
+     bool no_pdl              = false;
+     bool l2pin               = false;
+     bool do_profile          = false;
++    int roll_cap = 0, copy_cap = 0;
+     bool serve_stdin         = false;
+     std::string dump_logits  = "";
+     std::string dump_df_train = "";
+@@ -5605,6 +5924,19 @@
+         else if (a == "--no-l2pin") l2pin = false;
+         else if (a == "--l2pin") l2pin = true;
+         else if (a == "--profile") do_profile = true;
++        else if (a == "--ish-roll" || a == "--ish-copy") {
++            std::string size = (i+1 < argc) ? argv[++i] : "";
++            if (size.empty() || size.size()>4 || size.find_first_not_of("0123456789")!=std::string::npos) {
++                fprintf(stderr,"--ish-roll/--ish-copy expects a block length from 32 to 4096\n");
++                return 2;
++            }
++            int& cap = a == "--ish-roll" ? roll_cap : copy_cap;
++            cap = std::stoi(size);
++            if (cap < 32 || cap > 4096) {
++                fprintf(stderr,"--ish-roll/--ish-copy expects a block length from 32 to 4096\n");
++                return 2;
++            }
++        }
+         else if (a == "--serve-stdin") serve_stdin = true;
+         else if (a == "--dump-logits" && i + 1 < argc) dump_logits = argv[++i];
+         else if (a == "--dump-dflash-train" && i + 1 < argc) dump_df_train = argv[++i];
+@@ -5689,6 +6021,13 @@
+     if (!stop_ids_str.empty()) {
+         for (int64_t sid : parse_ids(stop_ids_str)) eng.stop_ids.insert(sid);
+     }
++    if ((roll_cap || copy_cap) && (!eng.target_nvfp4_lm || !eng.hc_use_fp8 || !eng.use_chunked_prefill ||
++                     !eng.w23_pf_cublaslt || eng.enable_sampling || (eng.kv_mode < 0 || eng.kv_mode > 1))) {
++        fprintf(stderr,"--ish-roll/--ish-copy requires --fp4 --kv bf16 or fp8 and greedy chunked prefill\n");
++        return 2;
++    }
++    eng.ish_roll = roll_cap;
++    eng.ish_copy = copy_cap;
+     eng.init(target_q4b, dflash_q4b, raw_dir);
+ 
+     if (do_profile) {
+@@ -5730,6 +6069,16 @@
+                 fflush(stdout);
+                 continue;
+             }
++            if (cmd == "ISH") {
++                eng.ish_report();
++                continue;
++            }
++            eng.ish_stats = {};
++            if (cmd == "GEN_S" && (roll_cap || copy_cap)) {
++                puts("ERR ish_greedy_only");
++                fflush(stdout);
++                continue;
++            }
+             if (cmd == "GEN_S") {
+                 float r_temp = 0.0f, r_top_p = 1.0f;
+                 int r_top_k = 0;
+@@ -5743,7 +6092,7 @@
+                 eng.sample_cfg.top_p = r_top_p;
+                 eng.sample_cfg.top_k = r_top_k;
+                 eng.sample_cfg.seed  = r_seed;
+-            } else if (cmd == "GEN") {
++            } else if (cmd == "GEN" || cmd == "GEN_O") {
+                 if (!(iss >> req_mode >> req_max_new >> req_stops >> req_ids)) {
+                     printf("ERR bad_request\n");
+                     fflush(stdout);
+@@ -5757,6 +6106,11 @@
+             auto req_prompt = parse_ids(req_ids);
+             if (req_prompt.empty()) {
+                 printf("ERR empty_prompt\n");
++                fflush(stdout);
++                continue;
++            }
++            if (std::any_of(req_prompt.begin(), req_prompt.end(), [](int64_t id) { return id < 0 || id >= VOCAB_SIZE; })) {
++                puts("ERR invalid_token");
+                 fflush(stdout);
+                 continue;
+             }
+@@ -5779,8 +6133,15 @@
+             if (req_mode == "nospec") {
+                 out = eng.generate_nospec(req_prompt, req_max_new, tps, true);
+             } else {
+-                bool use_sfx = (req_mode == "hybrid");
+-                out = eng.generate_dflash2(req_prompt, req_max_new, tps, al, use_sfx, nullptr, nullptr, true);
++                const bool base = req_mode == "base";
++                const bool offer = cmd == "GEN_O";
++                if (offer && (req_mode != "hybrid" || !eng.ish_roll || eng.ish_copy)) {
++                    puts("ERR offer_needs_roll_only");
++                    fflush(stdout);
++                    continue;
++                }
++                const bool sfx = base || req_mode == "hybrid" || offer;
++                out = eng.generate_dflash2(req_prompt, req_max_new, tps, al, sfx, nullptr, nullptr, true, !base, offer);
+             }
+             printf("DONE %zu %.1f %.1f %.3f\n", out.size(), eng.last_prefill_tps, tps, al);
+             fflush(stdout);
+diff --git a/csrc/ish_series.hpp b/csrc/ish_series.hpp
+new file mode 100644
+--- /dev/null
++++ b/csrc/ish_series.hpp
+@@ -0,0 +1,171 @@
++// Copyright 2026 kinda frontier. Licensed under Apache-2.0.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace ish {
++// Infer a repeating sequence from the generated prefix alone. Qwen4 uses
++// IDs 15..24 for individual digits. Treat a whole number as one symbol
++// when matching columns, so a carry does not shift all subsequent fields.
++struct Series {
++    struct Atom {
++        int64_t token;
++        int width;
++        int64_t value;
++    };
++
++    static std::vector<Atom> parse(const std::vector<int64_t>& input) {
++        const size_t start = input.size() > 1536 ? input.size() - 1536 : 0;
++        std::vector<Atom> seq;
++        seq.reserve(input.size() - start);
++        for (size_t i = start; i < input.size(); ++i) {
++            const int64_t t = input[i];
++            if (t < 15 || t > 24) {
++                seq.push_back({t, 0, 0});
++            } else if (seq.empty() || !seq.back().width) {
++                seq.push_back({-1, 1, t - 15});
++            } else {
++                if (++seq.back().width > 9) return {};
++                seq.back().value = seq.back().value * 10 + t - 15;
++            }
++        }
++        return seq;
++    }
++
++    // Demand three complete cycles and at least 48 matching symbols when
++    // available. A single mismatched non-numeric field disqualifies a cycle.
++    static int period(const std::vector<Atom>& seq) {
++        const int n = int(seq.size());
++        for (int p = 6; p <= n / 3; ++p) {
++            const int span = std::min(n - p, std::max(48, 2*p));
++            int j = 0;
++            while (j < span && seq[n-1-j].token == seq[n-1-j-p].token) ++j;
++            if (j == span) return p;
++        }
++        return 0;
++    }
++
++    // A row can contain independent cycles (e.g. a seven-day schedule and
++    // an alternating shift). Looking for the joint period can waste many rows.
++    // A cycle of unique symbols is unambiguous after the first return.
++    // Repeated symbols inside a cycle need a second complete observation.
++    static bool distinct(const std::vector<Atom>& seq, int at, int stride, int size) {
++        for (int i=0; i<size; ++i)
++            for (int j=0; j<i; ++j)
++                if (seq[at-i*stride].token == seq[at-j*stride].token) return false;
++        return true;
++    }
++
++    static int repeat(const std::vector<Atom>& seq, int at, int stride, int rows) {
++        for (int step = 1; step <= std::min(8,rows-1); ++step) {
++            int k = 0;
++            while (k + step < rows &&
++                   seq[at-k*stride].token == seq[at-(k+step)*stride].token) ++k;
++            if (k + step != rows) continue;
++            if (2*step <= rows || distinct(seq, at, stride, step)) return step*stride;
++        }
++        return 0;
++    }
++
++    static bool aligned(const std::vector<Atom>& seq, int p) {
++        const int n = int(seq.size());
++        int differences = 0, numbers = 0;
++        for (int i=n-p; i<n; ++i) {
++            if (bool(seq[i].width) != bool(seq[i-p].width)) return false;
++            if (seq[i].width) ++numbers;
++            if (seq[i].token != seq[i-p].token && ++differences * 5 > p) return false;
++        }
++        return numbers > 0;
++    }
++
++    static std::vector<int> columns(const std::vector<Atom>& seq) {
++        const int n = int(seq.size());
++        for (int p=6; p<=n/4; ++p) {
++            if (!aligned(seq, p)) continue;
++            // Before risking a long block on a single categorical return,
++            // require two cycles in at least one changing column.
++            bool changing = false, confirmed = false;
++            std::vector<int> strides;
++            for (int i=n-p; i<n; ++i) {
++                // An early column in the current row may already have an
++                // extra observation. Use it when it completes a longer cycle.
++                const int rows = std::min(16, n/p);
++                int step = repeat(seq, i, p, rows);
++                if (!step && i>=rows*p && rows<16) step = repeat(seq, i, p, rows+1);
++                if (!step) break;
++                if (step > p) {
++                    changing = true;
++                    if (2*step <= n) confirmed = true;
++                }
++                strides.push_back(step);
++            }
++            if (int(strides.size()) == p && (!changing || confirmed)) return strides;
++        }
++        return {};
++    }
++
++    static bool predict(const std::vector<Atom>& seq, int p, Atom& next) {
++        const size_t n = seq.size();
++        if (p < 1 || n < size_t(3*p)) return false;
++        next = seq[n-p];
++        const auto b = seq[n-2*p], c = seq[n-3*p];
++        if (next.token != b.token || next.token != c.token) return false;
++        if (!next.width) return true;
++        const int64_t step = next.value - b.value;
++        if (step != b.value - c.value) return false;
++        const bool padded = int(std::to_string(next.value).size()) < next.width;
++        next.value += step;
++        if (next.value < 0 || next.value > 999999999) return false;
++        if (!padded || next.width != b.width || b.width != c.width) next.width = 1;
++        return true;
++    }
++
++    static void append(std::vector<int64_t>& ids, Atom& next) {
++        if (!next.width) {
++            ids.push_back(next.token);
++            return;
++        }
++        std::string s = std::to_string(next.value);
++        while (int(s.size()) < next.width) s.insert(s.begin(), '0');
++        next.width = int(s.size());
++        for (char c : s) ids.push_back(15 + (c-'0'));
++    }
++
++    // The input already ends in a verified anchor, possibly mid-number.
++    // Return that anchor and at most capacity-1 new, unverified proposals.
++    static std::vector<int64_t> propose(const std::vector<int64_t>& input, int capacity) {
++        if (input.size() < 36 || capacity < 8 || capacity > 4096) return {};
++        auto seq = parse(input);
++        if (seq.empty()) return {};
++        const int partial = seq.back().width;
++        if (partial) seq.pop_back();
++        const int p = period(seq);
++        const auto stride = p ? std::vector<int>() : columns(seq);
++        if (!p && stride.empty()) return {};
++        const auto first = seq.size();
++
++        std::vector<int64_t> ids;
++        const int needed = capacity + partial - 1;
++        ids.reserve(needed + 9);
++        while (int(ids.size()) < needed) {
++            Atom next;
++            const int step = p ? p : stride[(seq.size()-first) % stride.size()];
++            if (p || seq[seq.size()-step].width) {
++                if (!predict(seq, step, next)) break;
++            } else {
++                next = seq[seq.size()-step];
++            }
++            append(ids, next);
++            seq.push_back(next);
++        }
++        if (int(ids.size()) < partial + 7) return {};
++        if (!std::equal(ids.begin(), ids.begin()+partial, input.end()-partial)) return {};
++        ids.erase(ids.begin(), ids.begin()+partial);
++        ids.insert(ids.begin(), input.back());
++        if (int(ids.size()) > capacity) ids.resize(capacity);
++        return ids;
++    }
++};
++}  // namespace ish
+diff --git a/csrc/ish_head.cuh b/csrc/ish_head.cuh
+new file mode 100644
+--- /dev/null
++++ b/csrc/ish_head.cuh
+@@ -0,0 +1,101 @@
++// Copyright 2026 kinda frontier. Licensed under Apache-2.0.
++#pragma once
++
++
++template<int N>
++__device__ __forceinline__ void ish_reduce(float (&v)[2*N], int (&ids)[2*N], int start, int count,
++                                          float* scores, int* keys) {
++    __shared__ float sv[4][8*N];
++    __shared__ int si[4][8*N];
++    const int t = threadIdx.x;
++    if (t%32 < 4) {
++        #pragma unroll
++        for (int k=0; k<2*N; ++k) {
++            int j = (k/2)*8 + (t%4)*2 + k%2;
++            sv[t/32][j] = v[k];
++            si[t/32][j] = ids[k];
++        }
++    }
++    __syncthreads();
++    if (t < 8*N && start+t < count) {
++        float score = sv[0][t];
++        int id = si[0][t];
++        #pragma unroll
++        for (int k=1; k<4; ++k) {
++            if (sv[k][t] > score) { score=sv[k][t]; id=si[k][t]; }
++        }
++        int dst = (start+t)*gridDim.x+blockIdx.x;
++        scores[dst] = score;
++        keys[dst] = id;
++    }
++}
++
++// A warp scores 16 vocabulary rows against 8*N hidden states per visit.
++// Preserve the NVFP4 dot-product order and the vocabulary tie-break order.
++// Only the final partial maxima leave the CTA.
++__device__ __forceinline__ void ish_dot(const uint4 a, const uint4 b, const uint4 x,
++        unsigned sa, unsigned sb, unsigned sx0, unsigned sx1, float4& result) {
++    mma_m16n8k64_nvfp4(result.x,result.y,result.z,result.w,
++                       a.x,b.x,a.y,b.y,x.x,x.y,sa,sx0);
++    mma_m16n8k64_nvfp4(result.x,result.y,result.z,result.w,
++                       a.z,b.z,a.w,b.w,x.z,x.w,sb,sx1);
++}
++
++__device__ __forceinline__ void ish_update(float v, int id, float& best, int& arg) {
++    if (v > best) { best = v; arg = id; }
++}
++
++template<int N>
++__device__ __forceinline__ void ish_inner(
++        const uint4* x, const uint4* xs, const uint4* w, const uint4* ws,
++        int r, int first, int count, int col, float4 (&sum)[N]) {
++    #pragma unroll 1
++    for (int j=0; j<8; ++j) {
++        const int wi = r*64 + j*8 + col;
++        const uint4 a = w[wi], b = w[wi+512], c = w[wi+4], d = w[wi+516];
++        const uint4 s = col < 2 ? ws[(r + 8*col)*8+j] : make_uint4(0,0,0,0);
++        #pragma unroll
++        for (int i=0; i<N; ++i) {
++            const int row = min(first + 8*i, count-1);
++            const int xi = row*64 + j*8 + col;
++            const uint4 t = col==0 ? xs[row*8+j] : make_uint4(0,0,0,0);
++            ish_dot(a,b,x[xi],  s.x,s.y,t.x,t.y,sum[i]);
++            ish_dot(c,d,x[xi+4],s.z,s.w,t.z,t.w,sum[i]);
++        }
++    }
++}
++
++template<int N>
++__global__ void ish_head(const uint4* __restrict__ x, const uint4* __restrict__ xs,
++        const uint4* __restrict__ w, const uint4* __restrict__ ws, const float* __restrict__ w2,
++        float* values, int* ids, int count) {
++    const int warp = threadIdx.x / 32, col = threadIdx.x % 4, group = threadIdx.x / 4 % 8;
++    const int start = blockIdx.y * N * 8;
++    float best[2*N];
++    int arg[2*N];
++    #pragma unroll
++    for (int k=0; k<2*N; ++k) { best[k] = -1e30f; arg[k] = 0; }
++
++    for (int base=(blockIdx.x*4+warp)*16; base<VOCAB_SIZE; base+=gridDim.x*64) {
++        const int r = base+group;
++        float4 sum[N] = {};
++        ish_inner(x,xs,w,ws,r,start+group,count,col,sum);
++        const float lo = w2[r], hi = w2[r+8];
++        #pragma unroll
++        for (int i=0; i<N; ++i) {
++            ish_update(sum[i].x*lo, r,   best[2*i],   arg[2*i]);
++            ish_update(sum[i].y*lo, r,   best[2*i+1], arg[2*i+1]);
++            ish_update(sum[i].z*hi, r+8, best[2*i],   arg[2*i]);
++            ish_update(sum[i].w*hi, r+8, best[2*i+1], arg[2*i+1]);
++        }
++    }
++    #pragma unroll
++    for (int k=0; k<2*N; ++k) {
++        #pragma unroll
++        for (int off=16; off>=4; off/=2) {
++            ish_update(__shfl_down_sync(0xffffffff,best[k],off),
++                       __shfl_down_sync(0xffffffff,arg[k],off),best[k],arg[k]);
++        }
++    }
++    ish_reduce<N>(best,arg,start,count,values,ids);
++}
+--- a/csrc/kernels_longctx.cuh
++++ b/csrc/kernels_longctx.cuh
+@@ -29,9 +29,9 @@
+ // ============================================================================
+ 
+ constexpr int QSA_SPLIT_KV    = 170; // Wave 21: 2 kvh x 170 splits = 340 CTAs (EXACT 2.00 WAVES on 170 SMs!)
+-constexpr int PF_MAX_C        = 4096;// Max tokens per prefill chunk (Wave 23.2: 4096 = 64*64 = 32*128 -> 128 toks/expert, 1-chunk 4K!)
++constexpr int PF_MAX_C        = 8192; // Upper bound on tokens per prefill chunk for ish sparse KV.
+ constexpr int PF_MOE_TILE     = 32;  // Up to 32 tokens per expert tile in legacy F16TC prefill MoE
+-constexpr int PF_MAX_TILES    = (PF_MAX_C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS; // exact worst-case tile count (1280)
++constexpr int PF_MAX_TILES    = (PF_MAX_C * TOP_K) / PF_MOE_TILE + NUM_EXPERTS; // exact worst-case tile count
+ 
+ struct PrefillMoeWorklist {
+     int num_tiles;

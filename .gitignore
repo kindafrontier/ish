@@ -6,6 +6,9 @@ build/
 dist/
 .ruff_cache/
 /engine/
+/.ish-build.*/
+/fixtures/
+/runs/
 /models/
 /edits.json
 /other.json

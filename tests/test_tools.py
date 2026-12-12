@@ -125,8 +125,8 @@ class Checks(unittest.TestCase):
 
     def test_parity(self) -> None:
         ref = (1, 2, 3)
-        baseline = record("x", "nospec", 0, 2, Sample(ref, 1, 1, 0, 100), ref)
-        wrong = record("x", "hybrid", 0, 2, Sample((1, 2), 8, 8, 0, 12), ref)
+        baseline = record("x", "nospec", 0, 2, Sample(ref, 1, 1, 1, 100), ref)
+        wrong = record("x", "hybrid", 0, 2, Sample((1, 2), 8, 8, 1, 12), ref)
         self.assertEqual(wrong.first_diff, 2)
         self.assertEqual(recommend([baseline, wrong]), "nospec")
 
